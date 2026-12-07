@@ -125,20 +125,25 @@ class BackupTest(CliCase):
 
         self.assertEqual(self.backups(), [])
 
-    def test_only_the_newest_ten_backups_are_kept(self):
+    def test_only_the_newest_backups_kept_are_kept_and_the_new_one_is_one(self):
+        kept = bridge.BACKUPS_KEPT
+        old = ["20200101T0000%02d000000Z" % i for i in range(kept + 2)]
         backups_root = os.path.join(self.state_dir, bridge.BACKUPS_DIRNAME)
         os.makedirs(backups_root)
-        for index in range(12):
-            os.makedirs(os.path.join(backups_root, "20200101T0000%02d000000Z" % index))
+        for name in old:
+            os.makedirs(os.path.join(backups_root, name))
         tl.write_record(self.a, tl.uid(5), mtime_ns=5_000_000_000)
 
         self.run_cli(*self.sync_args("--execute"))
 
         names = self.backups()
-        self.assertEqual(len(names), 10)
-        self.assertEqual(names[:9], ["20200101T0000%02d000000Z" % i for i in range(3, 12)])
+        self.assertEqual(len(names), kept)
+        # The run's own copy is the newest; the rest of the ring is the newest
+        # of the old ones (none of them when only one is kept).
+        self.assertNotIn(names[-1], old)
         self.assertTrue(names[-1].endswith("Z"))
-        self.assertNotIn("20200101T000000000000Z", names)
+        self.assertEqual(names[:-1], old[len(old) - (kept - 1):])
+        self.assertNotIn(old[0], names)
 
     def test_the_backup_preserves_record_bytes_and_exact_mtimes(self):
         """N5: a backup with drifted mtimes would restore a DIFFERENT merge."""
@@ -207,11 +212,14 @@ class BackupFailureTest(CliCase):
 
     def test_a_failed_backup_does_not_prune_a_good_backup_away(self):
         """The corpse sorts NEWEST, so pruning before removing it keeps it."""
+        good = ["20200101T0000%02d000000Z" % i
+                for i in range(bridge.BACKUPS_KEPT)]
         backups_root = os.path.join(self.state_dir, bridge.BACKUPS_DIRNAME)
         os.makedirs(backups_root)
-        for index in range(10):
-            os.makedirs(os.path.join(backups_root,
-                                     "20200101T0000%02d000000Z" % index))
+        for name in good:
+            tl.write_other(os.path.join(backups_root, name,
+                                        bridge.SESSIONS_DIRNAME),
+                           "marker.json", name.encode())
         tl.write_record(self.a, tl.uid(5), mtime_ns=5_000_000_000)
         self.make_unreadable()
 
@@ -219,9 +227,12 @@ class BackupFailureTest(CliCase):
             code, _ = self.run_cli(*self.sync_args("--execute"))
 
         self.assertNotEqual(code, 0)
-        self.assertEqual(len(self.backups()), 10)
-        self.assertIn("20200101T000009000000Z", self.backups())
-        self.assertIn("20200101T000000000000Z", self.backups())
+        # A full ring (with one kept: the only good backup) is left whole.
+        self.assertEqual(self.backups(), good)
+        for name in good:
+            with open(os.path.join(backups_root, name, bridge.SESSIONS_DIRNAME,
+                                   "marker.json"), "rb") as handle:
+                self.assertEqual(handle.read(), name.encode())
 
 
 class BackupSkipsUnreadableTest(CliCase):
@@ -406,7 +417,7 @@ class PruneRobustnessTest(CliCase):
         """B3: `ignore_errors` used to leave zombies, so the ring grew forever."""
         backups_root = os.path.join(self.state_dir, bridge.BACKUPS_DIRNAME)
         os.makedirs(backups_root)
-        for index in range(12):
+        for index in range(bridge.BACKUPS_KEPT + 2):
             os.makedirs(os.path.join(backups_root,
                                      "20200101T0000%02d000000Z" % index))
         locked = os.path.join(backups_root, "20200101T000000000000Z", "locked")
@@ -420,7 +431,8 @@ class PruneRobustnessTest(CliCase):
 
         self.assertEqual(code, 0)
         names = self.backups()
-        self.assertEqual(len(names), 10, "exactly ten kept, no zombies")
+        self.assertEqual(len(names), bridge.BACKUPS_KEPT,
+                         "exactly the ring's size kept, no zombies")
         self.assertNotIn("20200101T000000000000Z", names)
         self.assertNotIn("20200101T000001000000Z", names)
 
@@ -475,8 +487,10 @@ class PruneSymlinkTest(CliCase):
         the ring must not be one short for ever because of it."""
         outside, kept = self.outside_tree()
         root = self.backups_root()
-        for index in range(10):
-            os.makedirs(os.path.join(root, "20200101T0000%02d000000Z" % index))
+        real = ["20200101T0000%02d000000Z" % i
+                for i in range(bridge.BACKUPS_KEPT)]
+        for name in real:
+            os.makedirs(os.path.join(root, name))
         os.symlink(outside, os.path.join(root, "20190101T000000000000Z"))
         before = self.modes(outside, kept)
 
@@ -487,7 +501,7 @@ class PruneSymlinkTest(CliCase):
         self.assertEqual(self.modes(outside, kept), before)
         self.assertEqual(sorted(name for name in os.listdir(root)
                                 if not os.path.islink(os.path.join(root, name))),
-                         ["20200101T0000%02d000000Z" % i for i in range(10)])
+                         real)
         self.assertIn("symlink", "\n".join(logs.output))
 
     def test_make_writable_stops_at_a_symlink(self):

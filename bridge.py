@@ -104,7 +104,7 @@ import stat
 import subprocess
 import sys
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 SESSIONS_DIRNAME = "claude-code-sessions"
 LABEL = "com.claude-code-multi-account-bridge"
@@ -128,6 +128,11 @@ UNREADABLE_REASON = "unreadable"
 MAX_RECORD_BYTES = 8 * 1024 * 1024
 
 LOGGER = logging.getLogger("bridge")
+
+# What a cached digest must look like: anything else in its place is a damaged
+# cache entry, and an entry whose digest is wrong would make a stale copy look
+# already in sync.
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -420,9 +425,10 @@ def read_leaf(leaf, cache=None):
         return state
     # P2-1: creating the temp file needs write AND execute on the folder. A
     # 0555 leaf used to fail every single write, on every run, so the plan
-    # never converged: a full backup each time (ten runs and the ring holds
-    # nothing else) plus a temp file churned in the folder the app reads, which
-    # re-fires WatchPaths. Its records are still read: it may hold the newest.
+    # never converged: a full backup each time (back when every writing run
+    # made one, ten runs filled the ring of ten) plus a temp file churned in
+    # the folder the app reads, which re-fires WatchPaths. Its records are
+    # still read: it may hold the newest.
     if not os.access(leaf, os.W_OK | os.X_OK):
         state.leaf_blocked = ("not writable: no write/execute permission on "
                               "the folder")
@@ -586,6 +592,7 @@ class ParseCache(object):
             if [size, mtime_ns, ctime_ns, ino] != list(signature):
                 return None
             if (cached_parse is not bool(parse) or not isinstance(digest, str)
+                    or not SHA256_HEX_RE.match(digest)
                     or not isinstance(is_object, bool)
                     or not (activity is None or isinstance(activity, float))
                     or not (claimed_id is None or isinstance(claimed_id, str))):
@@ -896,13 +903,13 @@ def plan_sync(leaf_states):
 TEMP_PREFIX = ".bridge-tmp-"
 BACKUPS_DIRNAME = "backups"
 LOCK_FILENAME = "bridge.lock"
-BACKUPS_KEPT = 10
+BACKUPS_KEPT = 1
 # One full copy of the tree a day; every other writing run saves only the files
 # it is about to overwrite or delete, in a `<stamp>-changes` folder. A full copy
 # per run made a busy day's ring cover minutes, at the tree's size each time.
 FULL_BACKUP_INTERVAL = datetime.timedelta(hours=24)
 CHANGES_SUFFIX = "-changes"
-CHANGES_KEPT = 1000
+CHANGES_KEPT = 200
 # Fixed width and UTC, so plain name order is chronological order.
 STAMP_FORMAT = "%Y%m%dT%H%M%S%fZ"
 STAMP_RE = re.compile(r"^[0-9]{8}T[0-9]{12}Z$")

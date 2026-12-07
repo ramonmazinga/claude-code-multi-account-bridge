@@ -214,6 +214,17 @@ class BadCacheTest(CacheCase):
             path, tuple(raw[:4]), True, os.path.basename(path))
         self.assertIsNone(entry)
 
+    def test_a_digest_that_is_not_a_sha256_is_a_miss(self):
+        path, _ = self.converged_pair(5)
+        cache = bridge.ParseCache()
+        bridge.gather(self.root, cache)
+        for bad in ("", "abc", "G" * 64, "A" * 64, "a" * 63, "a" * 65):
+            raw = list(cache.new[path])
+            raw[5] = bad
+            entry = bridge.ParseCache({path: raw}).lookup(
+                path, tuple(raw[:4]), True, os.path.basename(path))
+            self.assertIsNone(entry, bad)
+
 
 class WhoWritesTheCacheTest(CacheCase):
     def test_a_dry_run_does_not_write_the_cache(self):

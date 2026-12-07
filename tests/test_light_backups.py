@@ -303,11 +303,40 @@ class SyncOnceBackupChoiceTest(LightCase):
         result = self.sync()
 
         self.assertEqual(self.changes_folders(), [])
-        self.assertEqual(len(self.names()), 2)
         self.assertNotEqual(result.backup, old)
+        # The new full copy is kept; the month-old one only while the ring has
+        # room for it beside the new one.
+        both = sorted([os.path.basename(old), os.path.basename(result.backup)])
+        self.assertEqual(self.names(), both[-bridge.BACKUPS_KEPT:])
         self.assertTrue(os.path.isfile(os.path.join(
             result.backup, tl.SESSIONS_DIRNAME, tl.uid(1), tl.uid(11),
             "local_%s.json" % tl.uid(5))))
+
+    def test_the_old_full_copy_is_pruned_only_once_the_new_one_is_whole(self):
+        """With one full copy kept, the old one is the only way back until the
+        new one is completely written and in place under its final name."""
+        rel = os.path.join(tl.uid(1), tl.uid(11), "local_%s.json" % tl.uid(5))
+        tl.write_record(self.a, tl.uid(5), mtime_ns=5_000_000_000)
+        old = os.path.basename(self.full_backup(NOW - datetime.timedelta(days=30)))
+        seen = []
+        original = bridge.prune_backups
+
+        def spy(backups_root, *args, **kwargs):
+            fresh = [name for name in sorted(os.listdir(backups_root))
+                     if bridge.STAMP_RE.match(name) and name != old]
+            seen.append((os.path.isdir(os.path.join(backups_root, old)),
+                         [os.path.isfile(os.path.join(
+                             backups_root, name, tl.SESSIONS_DIRNAME, rel))
+                          for name in fresh]))
+            return original(backups_root, *args, **kwargs)
+
+        bridge.prune_backups = spy
+        self.addCleanup(setattr, bridge, "prune_backups", original)
+
+        result = self.sync()
+
+        self.assertEqual(seen, [(True, [True])])
+        self.assertEqual(self.names()[-1], os.path.basename(result.backup))
 
     def test_a_recent_full_backup_means_only_the_touched_files_are_saved(self):
         sid, doomed_id, new_id = tl.uid(5), tl.uid(6), tl.uid(7)

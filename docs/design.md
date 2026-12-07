@@ -96,17 +96,20 @@ sessions are left untouched.
 backup is taken, in one of two forms. When no full backup exists from the last
 24 hours, the entire `claude-code-sessions` tree is copied to
 `~/.claude-code-multi-account-bridge/backups/<UTC timestamp>/` (keep the newest
-10, made writable before removal so a read-only directory inside one cannot
+one, written in full and renamed into place before the previous one is pruned;
+made writable before removal so a read-only directory inside one cannot
 strand it; a symlink named like a timestamp is not a backup, is never chmod'd or
 deleted, and does not occupy a slot in the ring; nor does any folder not named
 exactly like one of this tool's timestamps). Otherwise only the files the
 run is about to overwrite or delete are copied, bytes and mtime, to
 `backups/<UTC timestamp>-changes/claude-code-sessions/<same relative path>`
-(keep the newest 1000, a ring of its own: change sets never evict a full backup
+(keep the newest 200, a ring of its own: change sets never evict a full backup
 and the reverse); a run with nothing to save, because every destination is new,
 makes no folder. The reason is measured: a real tree is ~180 MB and a busy day
 has hundreds of writing runs, so a full copy per run wrote that much each time
-and left a ring of 10 covering minutes. A full backup dated in the future never
+and left the ring of 10 full copies kept then covering minutes. One full copy is
+kept now because the tree is hundreds of MB and a day-old full copy plus the
+change sets covers everything the tool overwrites. A full backup dated in the future never
 counts as recent, and a run never prunes the folder it has just made, so a wrong
 clock cannot switch backups off. A failed change-set copy aborts the run exactly
 as a failed full copy does. Either kind is copied under a `.partial-<name>`
@@ -206,7 +209,8 @@ than a write.
   `.bridge-tmp-*` files in EVERY leaf it read (regular files with that prefix
   only, never a directory or symlink, and only on an `--execute` run, which is
   the only one that holds the lock — never in `status` or a dry run), full backups
-  past the newest 10 and change sets past the newest 1000 (never a symlink), a
+  other than the newest one and change sets past the newest 200 (never a
+  symlink), a
   `.partial-<timestamp>` or `.partial-<timestamp>-changes` folder a killed run
   left in the backups folder (never a symlink, never a `.partial-` folder with
   any other name), its lock file — and only the one it claimed itself — and its plist on

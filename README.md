@@ -229,15 +229,19 @@ For each session id found in any leaf folder:
 - **A backup precedes the first write of a run.** Once a day the whole
   `claude-code-sessions` tree is copied to
   `~/.claude-code-multi-account-bridge/backups/<UTC timestamp>/`, keeping the
-  newest 10. Every other run that writes copies only the files it is about to
-  overwrite or remove, to `backups/<UTC timestamp>-changes/` at the same
-  relative paths, keeping the newest 1000. Every copy keeps the file's bytes and
-  exact mtime. (Earlier versions copied the whole tree before every writing run:
-  on the author's install that was 182 MB a time, hundreds of times a day, and
-  the ring of 10 covered only the last few minutes.) A `-changes` folder is the
+  newest one only. Every other run that writes copies only the files it is about
+  to overwrite or remove, to `backups/<UTC timestamp>-changes/` at the same
+  relative paths, keeping the newest 200. Every copy keeps the file's bytes and
+  exact mtime. One full copy is enough: the tree is hundreds of MB, and a
+  day-old full copy plus the change sets covers everything the tool overwrites.
+  The new full copy is written completely before the previous one is removed,
+  and a failed one never removes it. (Earlier versions copied the whole tree
+  before every writing run: on the author's install that was 182 MB a time,
+  hundreds of times a day, and the ring of 10 full copies kept then covered only
+  the last few minutes.) A `-changes` folder is the
   previous copy of everything that run replaced or removed, so what the tool
   overwrites can be got back for as long as that folder is among the newest
-  1000 (or a full copy still holds it); it does not list what the run added.
+  200 (or a full copy still holds it); it does not list what the run added.
   Both kinds are copied under a `.partial-` name and renamed when complete, so
   a copy cut short by a logout or shutdown never passes for a backup. No backup is
   taken for a dry run or when there is nothing to do; and a run that only adds
@@ -252,7 +256,7 @@ For each session id found in any leaf folder:
   half-written backup, applies nothing and exits non-zero.
 - **A symlink in the backups folder is not a backup.** One named like a
   timestamp is never chmod'd, never deleted and never counted against the
-  newest-10 ring. Neither is a folder that is not named exactly like one of this
+  ring of full copies. Neither is a folder that is not named exactly like one of this
   tool's timestamps: whatever else you keep in there is left alone.
 - **A lock file** (`~/.claude-code-multi-account-bridge/bridge.lock`) stops
   overlapping `--execute` runs; a second run exits 2 and names the file and the
@@ -304,8 +308,8 @@ For each session id found in any leaf folder:
   one holding the lock — a dry run and `status` sweep nothing). That sweep runs
   before the backup and even when there is nothing else to do, because a
   converged tree is exactly where a leftover would otherwise sit for ever.
-  Then: full backups past the newest 10 and `-changes` folders past the newest
-  1000 (never a symlink), a `.partial-<timestamp>` or
+  Then: full backups other than the newest one and `-changes` folders past the
+  newest 200 (never a symlink), a `.partial-<timestamp>` or
   `.partial-<timestamp>-changes` folder left in the backups folder by a run that
   was killed mid-copy (never a symlink, and never a `.partial-` folder with any
   other name), the oldest part of its own two log files once one

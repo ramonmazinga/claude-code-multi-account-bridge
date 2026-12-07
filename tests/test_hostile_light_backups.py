@@ -425,7 +425,8 @@ class BackupsFolderShapeTest(HostileCase):
 
     def test_prune_never_removes_or_counts_a_folder_not_named_a_stamp(self):
         """needs_full_backup says only a stamp-named folder is a backup."""
-        fulls = ["20200101T0000%02d000000Z" % i for i in range(12)]
+        fulls = ["20200101T0000%02d000000Z" % i
+                 for i in range(bridge.BACKUPS_KEPT + 2)]
         junk = ["00-notes", "20200101T000000000000Zx",
                 "20201399T000000000000Z", "99-zz-notes"]
         os.makedirs(self.backups_root)
@@ -437,13 +438,15 @@ class BackupsFolderShapeTest(HostileCase):
         left = self.names()
         for name in junk:
             self.assertIn(name, left)
-        self.assertEqual([n for n in fulls if n in left], fulls[-10:])
+        self.assertEqual([n for n in fulls if n in left],
+                         fulls[-bridge.BACKUPS_KEPT:])
 
-    def test_1005_changes_folders_are_cut_to_the_cap_newest_kept(self):
+    def test_changes_folders_past_the_cap_are_cut_to_it_newest_kept(self):
+        cap = bridge.CHANGES_KEPT
         os.makedirs(self.backups_root)
         old = [(datetime.datetime(2020, 1, 1, tzinfo=UTC)
                 + datetime.timedelta(seconds=i)).strftime(STAMP) + "-changes"
-               for i in range(1005)]
+               for i in range(cap + 5)]
         for name in old:
             os.makedirs(os.path.join(self.backups_root, name))
         self.recent_full_backup()
@@ -452,8 +455,8 @@ class BackupsFolderShapeTest(HostileCase):
         self.assertEqual(self.run_cli("--execute")[0], 0)
 
         changes = self.changes_folders()
-        self.assertEqual(len(changes), 1000)
-        self.assertEqual(changes[:999], old[-999:])
+        self.assertEqual(len(changes), cap)
+        self.assertEqual(changes[:-1], old[len(old) - (cap - 1):])
         self.assertGreater(changes[-1], old[-1])
 
     def test_a_full_backup_with_an_empty_tree_counts(self):
@@ -472,10 +475,14 @@ class BackupsFolderShapeTest(HostileCase):
         result = self.sync()
 
         self.assertEqual(result.applied["errors"], 0)
-        self.assertEqual(len(self.full_folders()), 2)
-        self.assertTrue(os.path.isdir(tomorrow))
         self.assertTrue(os.path.isdir(result.backup))
         self.assertRegex(os.path.basename(result.backup), bridge.STAMP_RE)
+        # This run's full copy is the one the ring protects; tomorrow's stays
+        # only if the ring has a second slot for it.
+        expected = [os.path.basename(result.backup)]
+        if bridge.BACKUPS_KEPT >= 2:
+            expected.append(os.path.basename(tomorrow))
+        self.assertEqual(self.full_folders(), sorted(expected))
 
     def test_the_24_hour_edge_one_second_either_side(self):
         now = datetime.datetime(2026, 11, 12, 6, 0, 0, tzinfo=UTC)
@@ -554,10 +561,14 @@ class TwoRingsTest(HostileCase):
 
         removed = bridge.prune_backups(self.backups_root)
 
-        self.assertEqual(len(removed), 20 + 100)
+        self.assertEqual(len(removed),
+                         (len(fulls) - bridge.BACKUPS_KEPT)
+                         + (len(changes) - bridge.CHANGES_KEPT))
         left = self.names()
-        self.assertEqual([n for n in fulls if n in left], fulls[-10:])
-        self.assertEqual([n for n in changes if n in left], changes[-1000:])
+        self.assertEqual([n for n in fulls if n in left],
+                         fulls[-bridge.BACKUPS_KEPT:])
+        self.assertEqual([n for n in changes if n in left],
+                         changes[-bridge.CHANGES_KEPT:])
         for name in links:
             self.assertTrue(os.path.islink(os.path.join(self.backups_root,
                                                         name)))
