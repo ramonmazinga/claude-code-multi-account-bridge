@@ -104,7 +104,7 @@ import stat
 import subprocess
 import sys
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 SESSIONS_DIRNAME = "claude-code-sessions"
 LABEL = "com.claude-code-multi-account-bridge"
@@ -181,36 +181,111 @@ class FileEntry(object):
     case-folded for identity (APFS is case-insensitive, so two cases are one
     file there), but on a case-SENSITIVE filesystem the folded id is not the
     file name, and a path built from it points at nothing (R2-B2). Equality
-    still compares bytes and mtime only: `name` says where this copy lives, not
-    what it is.
+    compares digest, size and mtime only: `name` says where this copy lives,
+    not what it is.
+
+    The planner needs only what the parse yields — whether it is a JSON object,
+    its lastActivityAt, its own id — plus the digest; those come from the
+    parse cache for a file that has not changed. The bytes are needed only for
+    a winner that must be copied, so such an entry (`from_cache`) loads them
+    LAZILY, and only if the file still has the stat signature and digest it was
+    cached with. Otherwise `content` is None: the file changed under us, and
+    the caller must not write anything for it this run.
     """
 
-    __slots__ = ("content", "mtime_ns", "parsed", "name")
+    __slots__ = ("_content", "mtime_ns", "name", "path", "size", "signature",
+                 "_digest", "is_object", "activity", "claimed_id")
 
     def __init__(self, content, mtime_ns, parsed=None, name=None):
-        self.content = content
+        self._content = content
         self.mtime_ns = mtime_ns
-        self.parsed = parsed
         self.name = name
+        self.path = None
+        self.size = len(content)
+        self.signature = None
+        self._digest = None
+        self.is_object = parsed is not None
+        self.activity = _activity(parsed) if parsed is not None else NO_ACTIVITY
+        claimed = parsed.get(ID_FIELD) if parsed is not None else None
+        self.claimed_id = claimed if isinstance(claimed, str) else None
+
+    @classmethod
+    def from_cache(cls, path, name, signature, digest, is_object, activity,
+                   claimed_id):
+        """An entry whose bytes stay on disk until somebody needs them."""
+        entry = cls.__new__(cls)
+        entry._content = None
+        entry.size, entry.mtime_ns = signature[0], signature[1]
+        entry.name = name
+        entry.path = path
+        entry.signature = signature
+        entry._digest = digest
+        entry.is_object = is_object
+        entry.activity = activity
+        entry.claimed_id = claimed_id
+        return entry
 
     @property
     def digest(self):
-        return hashlib.sha256(self.content).hexdigest()
+        if self._digest is None:
+            self._digest = hashlib.sha256(self._content).hexdigest()
+        return self._digest
+
+    @property
+    def content(self):
+        """The bytes, or None when the file no longer is the one we planned on."""
+        if self._content is None and self.path is not None:
+            self._content = _load_verified(self.path, self.signature,
+                                           self._digest)
+        return self._content
+
+    @property
+    def parsed(self):
+        """The record as a dict, parsed on demand (None if not a JSON object)."""
+        if not self.is_object:
+            return None
+        content = self.content
+        return None if content is None else json.loads(content.decode("utf-8"))
 
     def __eq__(self, other):
         return (isinstance(other, FileEntry)
-                and self.content == other.content
+                and self.digest == other.digest
+                and self.size == other.size
                 and self.mtime_ns == other.mtime_ns)
 
     def __ne__(self, other):
         return not self.__eq__(other)
 
     def __hash__(self):
-        return hash((self.content, self.mtime_ns))
+        return hash((self.digest, self.size, self.mtime_ns))
 
     def __repr__(self):
         return "FileEntry(len=%d, mtime_ns=%d, parsed=%s, name=%r)" % (
-            len(self.content), self.mtime_ns, self.parsed is not None, self.name)
+            self.size, self.mtime_ns, self.is_object, self.name)
+
+
+def _stat_signature(st):
+    """What says a file is still the one we read: any write moves ctime."""
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def _load_verified(path, signature, digest):
+    """The bytes at path if it still matches signature and digest, else None.
+
+    The fstat is of the handle we read through, so a file replaced (or a
+    symlink swapped in) after the listing shows up as a different inode, and
+    the digest catches a write that landed while we were reading.
+    """
+    try:
+        with open(path, "rb") as handle:
+            if _stat_signature(os.fstat(handle.fileno())) != tuple(signature):
+                return None
+            content = handle.read()
+    except OSError:
+        return None
+    if hashlib.sha256(content).hexdigest() != digest:
+        return None
+    return content
 
 
 class LeafState(object):
@@ -320,13 +395,14 @@ def looks_like_ours(filename):
             or filename.startswith(TOMBSTONE_PREFIX))
 
 
-def read_leaf(leaf):
+def read_leaf(leaf, cache=None):
     """Read one leaf. Only local_<uuid>.json and deleted_<uuid> are read.
 
     An entry that cannot be read or written is recorded in `blocked` rather
     than silently skipped (see LeafState); a name that only looks like ours
     lands in `ignored`. Records that do not parse as a JSON object are read
-    normally and keep parsed=None.
+    normally and keep parsed=None. With a ParseCache, a file whose stat
+    signature is unchanged is neither opened nor parsed.
     """
     state = LeafState(leaf)
     try:
@@ -353,14 +429,14 @@ def read_leaf(leaf):
         LOGGER.warning("cannot write into the leaf %s: %s; its records still "
                        "take part as sources, but nothing will be written "
                        "into it", leaf, state.leaf_blocked)
-    return _read_entries(state, sorted(children, key=lambda e: e.name))
+    return _read_entries(state, sorted(children, key=lambda e: e.name), cache)
 
 
 AMBIGUOUS_CASE = ("two names in this folder differ only in case for one "
                   "session id: which one the app reads is unknowable")
 
 
-def _read_entries(state, entries):
+def _read_entries(state, entries, cache=None):
     """Classify one leaf's directory entries into the LeafState.
 
     Split out from read_leaf so the case-sensitive-filesystem behaviour can be
@@ -400,7 +476,8 @@ def _read_entries(state, entries):
                 LOGGER.warning("%s: %s", AMBIGUOUS_CASE, path)
             del table[session_id]
             continue
-        item, reason = _read_entry(entry.path, parse=is_record, name=entry.name)
+        item, reason = _read_entry(entry.path, parse=is_record, name=entry.name,
+                                   cache=cache)
         if item is None:
             # We hold a copy of this id we cannot read: block the id as well as
             # the path, so no other leaf's copy is written over it.
@@ -429,7 +506,7 @@ def _not_a_regular_file_reason(path):
     return "not a regular file"
 
 
-def _read_entry(path, parse=True, name=None):
+def _read_entry(path, parse=True, name=None, cache=None):
     """(FileEntry, None) on success, (None, reason) when it must be blocked."""
     try:
         st = os.lstat(path)
@@ -438,14 +515,27 @@ def _read_entry(path, parse=True, name=None):
                 MAX_RECORD_BYTES, st.st_size)
             LOGGER.warning("not reading %s: %s", path, reason)
             return None, reason
+        signature = _stat_signature(st)
+        if cache is not None:
+            hit = cache.lookup(path, signature, parse, name)
+            if hit is not None:
+                return hit, None
         with open(path, "rb") as fh:
             content = fh.read()
+            # Only a file that did not move while we read it may be cached: a
+            # signature paired with bytes from another version would be
+            # trusted, unread, on every later run.
+            settled = _stat_signature(os.fstat(fh.fileno())) == signature
     except OSError as error:
         LOGGER.warning("cannot read %s: %s", path, error)
         return None, "%s: %s" % (UNREADABLE_REASON, error)
     if not parse:
-        return FileEntry(content, st.st_mtime_ns, None, name), None
-    return _load_from_bytes(content, st.st_mtime_ns, name=name), None
+        item = FileEntry(content, st.st_mtime_ns, None, name)
+    else:
+        item = _load_from_bytes(content, st.st_mtime_ns, name=name)
+    if cache is not None and settled:
+        cache.store(path, signature, parse, item)
+    return item, None
 
 
 def _load_from_bytes(content, mtime_ns, name=None):
@@ -456,6 +546,139 @@ def _load_from_bytes(content, mtime_ns, name=None):
         candidate = None
     parsed = candidate if isinstance(candidate, dict) else None
     return FileEntry(content, mtime_ns, parsed, name)
+
+
+# --------------------------------------------------------------- parse cache
+
+# While any session is open the app rewrites a record every few seconds, so the
+# agent runs every THROTTLE_INTERVAL; reading and parsing every record of every
+# leaf made each of those runs cost seconds of CPU for the one file that moved.
+PARSE_CACHE_FILENAME = "parse-cache.json"
+PARSE_CACHE_FORMAT = 1
+
+
+class ParseCache(object):
+    """What reading each record yielded, keyed by path and stat signature.
+
+    `old` is what the file on disk said; `new` collects exactly the entries
+    this run saw, so a file that is gone drops out by itself. Only an
+    --execute run under the lock ever writes it back (save_parse_cache).
+    """
+
+    __slots__ = ("old", "new")
+
+    def __init__(self, entries=None):
+        self.old = entries if entries is not None else {}
+        self.new = {}
+
+    def lookup(self, path, signature, parse, name):
+        """A lazy FileEntry when path is cached with this signature, else None.
+
+        Any entry of an unexpected shape is a miss, never an error: the worst
+        a bad cache may cost is a full read.
+        """
+        raw = self.old.get(path)
+        if raw is None:
+            return None
+        try:
+            (size, mtime_ns, ctime_ns, ino, cached_parse, digest, is_object,
+             activity, claimed_id) = raw
+            if [size, mtime_ns, ctime_ns, ino] != list(signature):
+                return None
+            if (cached_parse is not bool(parse) or not isinstance(digest, str)
+                    or not isinstance(is_object, bool)
+                    or not (activity is None or isinstance(activity, float))
+                    or not (claimed_id is None or isinstance(claimed_id, str))):
+                return None
+        except (TypeError, ValueError):
+            return None
+        self.new[path] = raw
+        return FileEntry.from_cache(
+            path, name, tuple(signature), digest, is_object,
+            NO_ACTIVITY if activity is None else activity, claimed_id)
+
+    def store(self, path, signature, parse, item):
+        # -inf is not JSON; None stands for "no usable lastActivityAt".
+        activity = None if item.activity == NO_ACTIVITY else item.activity
+        self.new[path] = list(signature) + [
+            bool(parse), item.digest, item.is_object, activity, item.claimed_id]
+
+    def forget(self, paths):
+        for path in paths:
+            self.new.pop(path, None)
+
+    def changed(self):
+        # Compared as serialised text, so a NaN activity (json.loads accepts
+        # one) does not read as a change on every run.
+        return _dump_entries(self.new) != _dump_entries(self.old)
+
+
+def _dump_entries(entries):
+    return json.dumps(entries, sort_keys=True)
+
+
+def load_parse_cache(state_dir):
+    """The cache in state_dir, or an empty one. Never raises.
+
+    Missing, unreadable, corrupt, another format or another version of this
+    tool all mean "no cache": a full read, exactly as before the cache existed.
+    """
+    path = os.path.join(state_dir, PARSE_CACHE_FILENAME)
+    try:
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return ParseCache()
+    if (not isinstance(data, dict)
+            or data.get("format") != PARSE_CACHE_FORMAT
+            or data.get("version") != __version__
+            or not isinstance(data.get("entries"), dict)):
+        return ParseCache()
+    return ParseCache(data["entries"])
+
+
+def save_parse_cache(state_dir, cache):
+    """Write the cache atomically, and only when it changed. Never raises.
+
+    Called only from an --execute run, which holds the lock: that is what makes
+    one fixed temp name safe, and a killed run's leftover is simply overwritten.
+    The state directory is never created for it.
+    """
+    if not cache.changed():
+        return False
+    path = os.path.join(state_dir, PARSE_CACHE_FILENAME)
+    temp = path + ".tmp"
+    payload = json.dumps({"format": PARSE_CACHE_FORMAT, "version": __version__,
+                          "entries": cache.new}, sort_keys=True)
+    try:
+        with open(temp, "wb") as handle:
+            handle.write(payload.encode("utf-8"))
+        os.replace(temp, path)
+    except OSError as error:
+        # The cache only saves time: losing it costs one full read next run.
+        LOGGER.debug("could not save the parse cache %s: %s", path, error)
+        _unlink_quietly(temp)
+        return False
+    return True
+
+
+def refresh_parse_cache(cache, paths):
+    """Re-read the files this run just wrote or deleted into the cache.
+
+    Without this the very next run would find them all changed and rewrite the
+    cache, although nothing happened in between. They go through the ordinary
+    read, so what is stored is exactly what that next run would store.
+    """
+    cache.forget(paths)
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        _read_entry(path, parse=record_id(os.path.basename(path)) is not None,
+                    name=os.path.basename(path), cache=cache)
 
 
 class RunResult(object):
@@ -532,8 +755,26 @@ def _activity(parsed):
     return float(value)
 
 
+def _winner_content(winner, source):
+    """The winner's bytes, or None (logged) when its file changed under us.
+
+    A cached entry's bytes are read only now; if the file is no longer the one
+    that won, copying either version would be wrong — the old bytes are gone,
+    the new ones were never judged — so that id gets nothing this run, and the
+    change that moved it re-fires the agent anyway.
+    """
+    content = winner.content
+    if content is None:
+        LOGGER.warning("not copying %s this run: it changed since it was "
+                       "read", source)
+    return content
+
+
 def plan_sync(leaf_states):
-    """Pure merge: leaf states in, a Plan out. Touches no filesystem.
+    """Merge: leaf states in, a Plan out. Writes nothing.
+
+    The only IO is loading the bytes of a cached winner that has to be copied
+    (see FileEntry); everything else is decided from what was read.
 
     Rules (docs/design.md):
       * union by session id; winner = newest mtime_ns, then larger
@@ -572,11 +813,11 @@ def plan_sync(leaf_states):
     for state in states:
         for session_id, item in sorted(state.records.items()):
             path = state.record_path(session_id)
-            if item.parsed is None:
+            if not item.is_object:
                 parse_failures.append(path)
                 continue
-            claimed = item.parsed.get(ID_FIELD)
-            if isinstance(claimed, str) and claimed.lower() != session_id:
+            claimed = item.claimed_id
+            if claimed is not None and claimed.lower() != session_id:
                 id_mismatches.append(path)
 
     tombstoned = sorted({sid for state in states for sid in state.tombstones})
@@ -588,15 +829,21 @@ def plan_sync(leaf_states):
         source_state, winner = max(
             holders, key=lambda pair: (pair[1].mtime_ns, pair[1].digest))
         source = source_state.tombstone_path(session_id)
+        copy_dests = []
         for state in writable:
             doomed = state.record_path(session_id)
             if session_id in state.records and doomed not in blocked:
                 deletes.append(Delete(doomed, session_id, source))
             copy_dest = state.tombstone_path(session_id)
             if session_id not in state.tombstones and copy_dest not in blocked:
-                tombstone_copies.append(Write(
-                    copy_dest, winner.content, winner.mtime_ns, source,
-                    "tombstone", ABSENT))
+                copy_dests.append(copy_dest)
+        # The deletes stand even so: a tombstone is final, whatever its bytes.
+        content = _winner_content(winner, source) if copy_dests else None
+        if content is not None:
+            tombstone_copies.extend(
+                Write(dest, content, winner.mtime_ns, source, "tombstone",
+                      ABSENT)
+                for dest in copy_dests)
 
     writes = []
     records_seen = 0
@@ -604,28 +851,31 @@ def plan_sync(leaf_states):
     for session_id in sorted(live_ids):
         candidates = [(state, state.records[session_id]) for state in states
                       if session_id in state.records
-                      and state.records[session_id].parsed is not None]
+                      and state.records[session_id].is_object]
         if not candidates:
             continue
         records_seen += 1
         if session_id in blocked_ids:
             continue
         source_state, winner = max(candidates, key=lambda pair: (
-            pair[1].mtime_ns, _activity(pair[1].parsed), pair[1].digest))
+            pair[1].mtime_ns, pair[1].activity, pair[1].digest))
         source = source_state.record_path(session_id)
+        pending = []
         for state in writable:
             dest = state.record_path(session_id)
             if dest == source or dest in blocked:
                 continue
             current = state.records.get(session_id)
-            if (current is not None
-                    and current.content == winner.content
-                    and current.mtime_ns == winner.mtime_ns):
+            if current is not None and current == winner:
                 continue
             expected = (ABSENT if current is None
                         else (current.mtime_ns, current.digest))
-            writes.append(Write(dest, winner.content, winner.mtime_ns,
-                                source, "record", expected))
+            pending.append((dest, expected))
+        content = _winner_content(winner, source) if pending else None
+        if content is not None:
+            writes.extend(Write(dest, content, winner.mtime_ns, source,
+                                "record", expected)
+                          for dest, expected in pending)
 
     return Plan(
         leaves=leaves,
@@ -680,9 +930,9 @@ def default_state_dir():
     return os.path.join(os.path.expanduser("~"), ".claude-code-multi-account-bridge")
 
 
-def gather(root):
+def gather(root, cache=None):
     """Read every leaf under root into LeafState objects."""
-    return [read_leaf(leaf) for leaf in discover_leaves(root)]
+    return [read_leaf(leaf, cache) for leaf in discover_leaves(root)]
 
 
 def apply_plan(plan):
@@ -1232,22 +1482,27 @@ def sync_once(root, execute=False, state_dir=None):
     """Plan a sync and, when execute is set, apply it.
 
     A backup is taken only when the plan is non-empty and execute is set, so
-    a dry run and a converged tree both leave the state directory alone. It is
+    a dry run leaves the state directory alone, and a converged tree touches
+    nothing in it but the parse cache (only when that changed). The backup is
     a full copy of the tree when none from the last FULL_BACKUP_INTERVAL
     exists, and otherwise only the files this run overwrites or deletes —
     which is nothing at all for a run that only adds files. The
     stale-temp-file sweep is the one thing an --execute run does even with
     nothing to apply: it holds the lock, so it is the only safe moment, and a
     converged tree is exactly where a leftover would otherwise sit for ever.
+    The parse cache is read by every run but written only here, by --execute,
+    for the same reason.
     """
-    plan = plan_sync(gather(root))
+    state_dir = state_dir or default_state_dir()
+    cache = load_parse_cache(state_dir)
+    plan = plan_sync(gather(root, cache))
     log_plan_findings(plan)
     if not execute:
         return SyncResult(plan=plan, backup=None, applied=None, backup_skipped=0)
     sweep_stale_temp_files(plan.leaves)
     if plan.is_empty():
+        save_parse_cache(state_dir, cache)
         return SyncResult(plan=plan, backup=None, applied=None, backup_skipped=0)
-    state_dir = state_dir or default_state_dir()
     if needs_full_backup(state_dir):
         backup = take_backup(root, state_dir, skip_paths=unreadable_paths(plan))
     else:
@@ -1260,9 +1515,14 @@ def sync_once(root, execute=False, state_dir=None):
         # undo what comes after it. take_backup or backup_changes has
         # already said why. (A Backup whose path is None means nothing needed
         # saving, and the run goes ahead.)
+        save_parse_cache(state_dir, cache)
         return SyncResult(plan=plan, backup=None,
                           applied=empty_applied(errors=1), backup_skipped=0)
     applied = apply_plan(plan)
+    refresh_parse_cache(cache, [write.dest for write in
+                                plan.writes + plan.tombstone_copies]
+                        + [delete.path for delete in plan.deletes])
+    save_parse_cache(state_dir, cache)
     return SyncResult(plan=plan, backup=backup.path, applied=applied,
                       backup_skipped=backup.skipped)
 
@@ -1730,7 +1990,8 @@ def cmd_status(args, runner):
     refused = _refuse_bad_paths(root, state_dir)
     if refused is not None:
         return refused
-    states = gather(root)
+    # Read-only: it may use the parse cache, but holds no lock to write it.
+    states = gather(root, load_parse_cache(state_dir))
     plan = plan_sync(states)
     # A read-only look must surface exactly what a sync would complain about.
     log_plan_findings(plan)

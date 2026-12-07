@@ -370,7 +370,7 @@ or cron.
 
 ```sh
 python3 bridge.py uninstall-agent            # unload + delete the plist
-rm -rf ~/.claude-code-multi-account-bridge   # backups, lock file, the agent's copy of bridge.py
+rm -rf ~/.claude-code-multi-account-bridge   # backups, lock file, parse cache, the agent's copy of bridge.py
 rm -rf <this clone>
 ```
 

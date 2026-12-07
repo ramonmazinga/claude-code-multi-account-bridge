@@ -701,7 +701,10 @@ class WriteMechanicsTest(TreeCase):
         original = os.replace
 
         def spy(src, dst, *args, **kwargs):
-            seen.append((src, dst))
+            # The parse cache is replaced too, but in the state directory:
+            # only renames into the sessions tree are the writes under test.
+            if dst.startswith(self.root + os.sep):
+                seen.append((src, dst))
             return original(src, dst, *args, **kwargs)
 
         os.replace = spy
